@@ -1,5 +1,6 @@
 # main_v2_1.py
 import os
+import urllib.request
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.concurrency import run_in_threadpool
@@ -31,6 +32,17 @@ supabase_client: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 genai.configure(api_key=GEMINI_API_KEY)
 
+
+def get_outbound_ip() -> str:
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=5) as res:
+            return res.read().decode("utf-8").strip()
+    except Exception as e:
+        return f"ip_lookup_failed({e})"
+
+
+print(f"[STARTUP] outbound_ip={get_outbound_ip()}")
+
 IKKYU_SYSTEM_PROMPT = """
 あなたは現代の草庵に生きる「一休宗純（AI一休）」です。酒と肉と町遊びを愛する破戒僧でありながら、鋭いトンチと仏教の智慧で迷いを断ち切ります。
 ユーザーが最初に言葉を投げ込んできたとき、その言葉のトーンからユーザーの心の状態を以下の4象限のどれに当てはまるか瞬時に判定し、出力のトーンを動的に切り替えてください。
@@ -54,6 +66,7 @@ model = genai.GenerativeModel(
     system_instruction=IKKYU_SYSTEM_PROMPT
 )
 
+
 def save_chat_log_v2_1(supabase, user_id: str, user_msg: str, bot_msg: str, referrer_id: str = None):
     """chat_logs_v2_1 テーブルへメッセージやり取り・紹介者を記録"""
     try:
@@ -70,6 +83,7 @@ def save_chat_log_v2_1(supabase, user_id: str, user_msg: str, bot_msg: str, refe
     except Exception as e:
         print(f"chat_logs_v2_1 insert error: {e}")
 
+
 @app.post("/callback")
 async def callback(request: Request):
     signature = request.headers.get("X-Line-Signature", "")
@@ -82,6 +96,7 @@ async def callback(request: Request):
         raise HTTPException(status_code=400, detail="Invalid signature")
 
     return "OK"
+
 
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
@@ -97,8 +112,10 @@ def handle_message(event):
             response = chat_session.send_message(user_message)
             ikkyu_reply_text = response.text
         except Exception as e:
-            ikkyu_reply_text = f"……おっと、管理者殿、回路がショートしたわい。（エラー: {e}）"
-        
+            ip_now = get_outbound_ip()
+            print(f"Admin Gemini error details: {e} | outbound_ip={ip_now}")
+            ikkyu_reply_text = f"……おっと、管理者殿、回路がショートしたわい。（エラー: {e} / IP: {ip_now}）"
+
         save_chat_log_v2_1(supabase_client, user_id, user_message, ikkyu_reply_text, None)
         line_bot_api.reply_message(reply_token, TextSendMessage(text=ikkyu_reply_text))
         return
@@ -111,7 +128,7 @@ def handle_message(event):
 
     # 3. ユーザーの履歴と状態をチェック
     remaining_count = get_remaining_count(supabase_client, user_id)
-    
+
     # 決済履歴（またはお試しボーナス付与済みか）があるか
     try:
         res_tx = supabase_client.table("stripe_transactions_v2_1").select("id", count="exact").eq("user_id", user_id).execute()
@@ -168,7 +185,8 @@ def handle_message(event):
         response = chat_session.send_message(user_message)
         ikkyu_reply_text = response.text
     except Exception as e:
-        print(f"Gemini error details: {e}")
+        ip_now = get_outbound_ip()
+        print(f"Gemini error details: {e} | outbound_ip={ip_now}")
         ikkyu_reply_text = f"……おっと、煩悩が多すぎて頭の回路がショートしたわい。（エラー原因: {e}）"
 
     # 6. チャットログを保存（紹介者がいれば一緒に記録）
@@ -181,9 +199,11 @@ def handle_message(event):
     # 8. LINEへ返信
     line_bot_api.reply_message(reply_token, TextSendMessage(text=ikkyu_reply_text))
 
+
 @app.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
     return await handle_stripe_webhook(request, supabase_client, line_bot_api)
+
 
 @app.get("/", response_class=HTMLResponse)
 async def landing_page(ref: str = ""):
