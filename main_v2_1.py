@@ -10,15 +10,14 @@ from linebot.models import MessageEvent, TextMessage, TextSendMessage
 import google.generativeai as genai
 from supabase import create_client, Client
 
-# 自作モジュール
-from stripe_utils import get_remaining_count, get_payment_message, handle_stripe_webhook
+from stripe_utils import get_remaining_count, get_payment_message, handle_stripe_webhook, STRIPE_LINK_5, STRIPE_LINK_10
 from time_utils import get_current_jst_str
 from gatekeeper_utils import calculate_gate_status, evaluate_user_access
+from ikkyu_messages import get_random_busy_rejection_message
 from lp import render_lp
 
 app = FastAPI()
 
-# 環境変数
 LINE_ACCESS_TOKEN = os.getenv("LINE_ACCESS_TOKEN")
 LINE_CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -67,14 +66,24 @@ model = genai.GenerativeModel(
 )
 
 
-def save_chat_log_v2_1(supabase, user_id: str, user_msg: str, bot_msg: str, referrer_id: str = None):
-    """chat_logs_v2_1 テーブルへメッセージやり取り・紹介者を記録"""
+def save_chat_log_v2_1(
+    supabase,
+    user_id: str,
+    user_msg: str,
+    bot_msg: str,
+    referrer_id: str = None,
+    traffic_state: str = None,
+    billing_type: str = None,
+):
+    """chat_logs_v2_1 テーブルへやり取り・混雑状態・課金区分を記録"""
     try:
         data = {
             "user_id": user_id,
             "user_message": user_msg,
             "bot_reply": bot_msg,
-            "created_at": get_current_jst_str()
+            "created_at": get_current_jst_str(),
+            "traffic_state": traffic_state,
+            "billing_type": billing_type,
         }
         if referrer_id:
             data["referrer_id"] = referrer_id
@@ -100,101 +109,100 @@ async def callback(request: Request):
 
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
-    # 1. まずはLINEから届いたデータを全部変数に入れる
     user_id = event.source.user_id
     user_message = event.message.text.strip()
     reply_token = event.reply_token
 
-    # 2. 管理者チェック
+    # 1. 管理者チェック（チケット消費・制限なし）
     if ADMIN_LINE_ID and user_id == ADMIN_LINE_ID:
+        gate_status = calculate_gate_status(supabase_client)
+        traffic_state = gate_status.get("traffic_state", "idle")
         try:
             chat_session = model.start_chat(history=[])
             response = chat_session.send_message(user_message)
             ikkyu_reply_text = response.text
+            billing_type = "free"
         except Exception as e:
             ip_now = get_outbound_ip()
             print(f"Admin Gemini error details: {e} | outbound_ip={ip_now}")
             ikkyu_reply_text = f"……おっと、管理者殿、回路がショートしたわい。（エラー: {e} / IP: {ip_now}）"
+            billing_type = "free"
 
-        save_chat_log_v2_1(supabase_client, user_id, user_message, ikkyu_reply_text, None)
+        save_chat_log_v2_1(
+            supabase_client,
+            user_id,
+            user_message,
+            ikkyu_reply_text,
+            None,
+            traffic_state=traffic_state,
+            billing_type=billing_type,
+        )
         line_bot_api.reply_message(reply_token, TextSendMessage(text=ikkyu_reply_text))
         return
 
-    # ★ 紹介者パラメータの抽出
+    # 2. 紹介者パラメータの抽出
     referrer_id = None
     if user_message.startswith("ref:"):
         referrer_id = user_message.replace("ref:", "").strip()
         user_message = "こんにちは、草庵にやってきたぞい。"
 
-    # 3. ユーザーの履歴と状態をチェック
+    # 3. 現在の混雑状況（3時間枠・3ログ基準）と残りチケット数を取得
+    gate_status = calculate_gate_status(supabase_client)
+    is_busy = gate_status.get("is_busy", False)
+    traffic_state = gate_status.get("traffic_state", "idle")
     remaining_count = get_remaining_count(supabase_client, user_id)
 
-    # 決済履歴（またはお試しボーナス付与済みか）があるか
-    try:
-        res_tx = supabase_client.table("stripe_transactions_v2_1").select("id", count="exact").eq("user_id", user_id).execute()
-        has_payment_history = (res_tx.count is not None and res_tx.count > 0) or len(res_tx.data) > 0
-    except Exception:
-        has_payment_history = remaining_count > 0
-
-    # ゲート混雑状況の取得
-    gate_status = calculate_gate_status(supabase_client)
-    is_gate_full = gate_status["is_gate_full"]
-
-    # ゲートキーパーによるアクセス判定
     access_decision = evaluate_user_access(
-        has_payment_history=has_payment_history,
-        has_referrer=(referrer_id is not None),
-        is_gate_full=is_gate_full
+        is_busy=is_busy,
+        remaining_count=remaining_count,
     )
 
-    # 4. 判定に応じた分岐処理
-    if access_decision == "blocked_by_gatekeeper":
-        # 門前払い（破戒僧の留守札）
-        absence_msg = (
-            "🚪【札：一休さんは町へ酒と肉の修行につき留守です】\n\n"
-            "本日分の一般無料枠はすべて埋まってしまったわい。\n"
-            "どうしても今すぐ問答したい生臭い奴は、下のリンクからお布施（ファストパス）を積んで裏口から叩き起こしにきなされ！\n\n"
-            f"👇 お布施で優先入場する\n{get_payment_message(user_id)[0]}"
-        )
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=absence_msg, with_web_page_preview=False))
+    # 4. 繁忙期かつチケット残数ゼロなら一休さんの気まぐれお断り＆お布施案内
+    if access_decision == "blocked_busy":
+        url_5 = f"{STRIPE_LINK_5}?client_reference_id={user_id}"
+        url_10 = f"{STRIPE_LINK_10}?client_reference_id={user_id}"
+        rejection_msg = get_random_busy_rejection_message(url_5, url_10)
+        line_bot_api.reply_message(reply_token, TextSendMessage(text=rejection_msg))
         return
 
-    # 初回アクセス（無料枠、または紹介経由で初参加）の場合、初回ボーナス（5回分）を自動付与
-    if not has_payment_history and remaining_count == 0:
-        try:
-            supabase_client.table("stripe_transactions_v2_1").insert({
-                "user_id": user_id,
-                "stripe_id": "trial_bonus_5",
-                "amount": 0,
-                "fee": 0,
-                "created_at": get_current_jst_str()
-            }).execute()
-            remaining_count = 5
-        except Exception as e:
-            print(f"Trial bonus grant error: {e}")
-
-    # 残数がゼロ以下の場合はお布施案内へ誘導
-    if remaining_count <= 0:
-        payment_msg = get_payment_message(user_id)
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=payment_msg, with_web_page_preview=False))
-        return
+    # 今回の問答での課金区分（閑散期なら 'free'、繁忙期で通すなら 'paid'）
+    planned_billing_type = "free" if access_decision == "allow_free" else "paid"
 
     # 5. Geminiによる回答生成
+    is_api_error = False
     try:
         chat_session = model.start_chat(history=[])
         response = chat_session.send_message(user_message)
         ikkyu_reply_text = response.text
     except Exception as e:
+        is_api_error = True
         ip_now = get_outbound_ip()
         print(f"Gemini error details: {e} | outbound_ip={ip_now}")
-        ikkyu_reply_text = f"……おっと、煩悩が多すぎて頭の回路がショートしたわい。（エラー原因: {e}）"
+        # エラー時は課金（チケット消費）せず 'free' 扱いにする
+        ikkyu_reply_text = (
+            "ふはは、わしの頭脳（Google）が工事中でふて寝しておるわい！\n"
+            "回数券は減っておらんから安心せい。少し時間を置いてまた叩きにきなされ。"
+        )
 
-    # 6. チャットログを保存（紹介者がいれば一緒に記録）
-    save_chat_log_v2_1(supabase_client, user_id, user_message, ikkyu_reply_text, referrer_id)
+    final_billing_type = "free" if is_api_error else planned_billing_type
 
-    # 7. 残り回数を末尾に添える
+    # 6. チャットログを保存
+    save_chat_log_v2_1(
+        supabase_client,
+        user_id,
+        user_message,
+        ikkyu_reply_text,
+        referrer_id=referrer_id,
+        traffic_state=traffic_state,
+        billing_type=final_billing_type,
+    )
+
+    # 7. 末尾ステータス表示（閑散期無料中か、残りチケット数か）
     current_remaining = get_remaining_count(supabase_client, user_id)
-    ikkyu_reply_text += f"\n\n──────────────\n🍶 残り問答：{current_remaining}回"
+    if final_billing_type == "free":
+        ikkyu_reply_text += f"\n\n──────────────\n🍶 閑散期につき無料問答中（お布施券：{current_remaining}回分）"
+    else:
+        ikkyu_reply_text += f"\n\n──────────────\n🍶 残り問答券：{current_remaining}回"
 
     # 8. LINEへ返信
     line_bot_api.reply_message(reply_token, TextSendMessage(text=ikkyu_reply_text))
@@ -207,7 +215,6 @@ async def stripe_webhook(request: Request):
 
 @app.get("/", response_class=HTMLResponse)
 async def landing_page(ref: str = ""):
-    # ゲート状況を自動計算してLPモジュールに渡す
     gate_status = calculate_gate_status(supabase_client)
     html_content = render_lp(gate_status, ref)
     return HTMLResponse(content=html_content)
