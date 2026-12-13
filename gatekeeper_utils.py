@@ -20,6 +20,7 @@ def calculate_gate_status(supabase_client) -> dict:
     - 枠内ログ3個以上: busy（繁忙期・チケット残数ありなら消費して問答 / 残数0ならお断り）
     """
     window_start = get_current_3h_window_start()
+    today_prefix = datetime.now(JST).strftime("%Y-%m-%d")
 
     try:
         res = (
@@ -32,25 +33,37 @@ def calculate_gate_status(supabase_client) -> dict:
         is_busy = slot_log_count >= BUSY_LOG_THRESHOLD
         traffic_state = "busy" if is_busy else "idle"
 
+        # LPの繁忙期表示用に「当日の課金問答数（billing_type == 'paid'）」を取得
+        res_paid_today = (
+            supabase_client.table("chat_logs_v2_1")
+            .select("id", count="exact")
+            .gte("created_at", f"{today_prefix} 00:00:00")
+            .eq("billing_type", "paid")
+            .execute()
+        )
+        today_paid_count = (
+            res_paid_today.count
+            if res_paid_today.count is not None
+            else len(res_paid_today.data)
+        )
+
         return {
             "traffic_state": traffic_state,
             "is_busy": is_busy,
             "slot_log_count": slot_log_count,
             "window_start": window_start,
-            # LP互換用キー
+            "today_paid_count": today_paid_count,
             "is_open": not is_busy,
-            "remaining": max(0, BUSY_LOG_THRESHOLD - slot_log_count) if not is_busy else 0,
         }
     except Exception as e:
         print(f"Gate status calculation error: {e}")
-        # 判定エラー時は無理に課金させず安全側に倒すか、必要に応じて調整
         return {
             "traffic_state": "idle",
             "is_busy": False,
             "slot_log_count": 0,
             "window_start": window_start,
+            "today_paid_count": 0,
             "is_open": True,
-            "remaining": BUSY_LOG_THRESHOLD,
         }
 
 
