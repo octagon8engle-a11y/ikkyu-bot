@@ -14,21 +14,23 @@ def render_lp(status: dict = None, ref: str = "", **kwargs) -> str:
         or "https://line.me/R/"
     )
 
-    is_open = status.get("is_open", True)
-    remaining = status.get("remaining", status.get("available_slots", None))
-    gate_msg = status.get("message", "")
+    is_busy = bool(status.get("is_busy", status.get("traffic_state") == "busy" or status.get("is_open") is False))
+    today_paid_count = int(status.get("today_paid_count", 0) or 0)
 
-    if not is_open:
+    if is_busy:
         live_badge_color = "#e11d48"
-        live_status_text = gate_msg or "現在満員（留守中）・ファストパス枠のみ案内中"
+        live_status_text = f"現在混み合い中（本日のファストパス問答：{today_paid_count}回）"
+        period_hook = "・いまは混み合う刻限。ファストパス（問答券）で割り込み問答も可能"
+        cta_label = "LINEで一休さんと問答する"
+        sub_note_text = "空いている刻限は無料で問答可能／混み合う刻限は問答券で優先案内"
     else:
         live_badge_color = "#10b981"
-        if remaining is not None:
-            live_status_text = gate_msg or f"現在入庵可能（本日の無料案内枠 残り {remaining} 名）"
-        else:
-            live_status_text = gate_msg or "現在入庵可能（通常案内中）"
+        live_status_text = "現在空いてます（閑散期につき無料問答チャンス！）"
+        period_hook = "・いまは閑散期につき無料問答チャンス！まずは気軽に草庵を覗く"
+        cta_label = "LINEで一休さんと無料問答する"
+        sub_note_text = "いま空いている時間帯は無料でお試しいただけます"
 
-    live_status_text = html.escape(str(live_status_text))
+    live_status_text = html.escape(live_status_text)
 
     ref_banner_html = ""
     if safe_ref:
@@ -229,11 +231,11 @@ def render_lp(status: dict = None, ref: str = "", **kwargs) -> str:
             <div class="hook-list">
                 <p>・愚痴やモヤモヤをそのまま投げ込む</p>
                 <p>・あえてボケたり、毒を吐かせて遊ぶ</p>
-                <p>・まずは5回分、気軽に草庵を覗いてみる</p>
+                <p>{period_hook}</p>
             </div>
 
-            <a href="{html.escape(line_url)}" class="cta-btn">LINEで一休さんと問答する<br>（無料5回）</a>
-            <div class="sub-note">友だち追加後すぐに5回分お試しいただけます</div>
+            <a href="{html.escape(line_url)}" class="cta-btn">{cta_label}</a>
+            <div class="sub-note">{sub_note_text}</div>
 
             <div class="referral-hint">
                 🎁 気まぐれな一休さんのご縁で、紹介特典が舞い込むことも
