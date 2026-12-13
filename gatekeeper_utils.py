@@ -1,60 +1,68 @@
 from datetime import datetime, timezone, timedelta
 
 JST = timezone(timedelta(hours=9))
-DAILY_FREE_CAPACITY = 5  # 1日の一般スタンバイ基本枠（お好みで調整可能）
+WINDOW_HOURS = 3
+BUSY_LOG_THRESHOLD = 3  # この枠内のログが3個以上で繁忙期（busy）
+
+
+def get_current_3h_window_start(now: datetime = None) -> str:
+    """現在時刻（JST）が属する3時間枠の開始時刻（YYYY-MM-DD HH:00:00）を返す"""
+    current = now.astimezone(JST) if now else datetime.now(JST)
+    start_hour = (current.hour // WINDOW_HOURS) * WINDOW_HOURS
+    window_start = current.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+    return window_start.strftime("%Y-%m-%d %H:%M:%S")
+
 
 def calculate_gate_status(supabase_client) -> dict:
     """
-    本日のチャット履歴や課金履歴を元に、USJゲートの混雑状況と無料枠の残数を自動計算する
+    現在の3時間枠内のログ件数から閑散期(idle) / 繁忙期(busy)を判定する
+    - 枠内ログ3個未満: idle（閑散期・無料問答OK / チケット消費なし）
+    - 枠内ログ3個以上: busy（繁忙期・チケット残数ありなら消費して問答 / 残数0ならお断り）
     """
-    today_prefix = datetime.now(JST).strftime("%Y-%m-%d")
-    
+    window_start = get_current_3h_window_start()
+
     try:
-        # 1. 本日チャットしたユニークユーザーを取得
-        res_chats = supabase_client.table("chat_logs_v2_1") \
-            .select("user_id").gte("created_at", f"{today_prefix} 00:00:00").execute()
-        today_users = list({row["user_id"] for row in res_chats.data if row.get("user_id")})
-
-        # 2. 課金履歴のあるユーザー（ファストパス保持者）を取得
-        res_paid = supabase_client.table("stripe_transactions_v2_1") \
-            .select("user_id").gt("amount", 0).execute()
-        paid_users = {row["user_id"] for row in res_paid.data if row.get("user_id")}
-
-        fastpass_today = sum(1 for u in today_users if u in paid_users)
-        free_today = sum(1 for u in today_users if u not in paid_users)
-
-        # ファストパス利用者が増えると、一般の無料枠も少しだけおまけで開放されるUSJ式ロジック
-        total_free_cap = DAILY_FREE_CAPACITY + (fastpass_today // 2)
-        free_remaining = max(0, total_free_cap - free_today)
+        res = (
+            supabase_client.table("chat_logs_v2_1")
+            .select("id", count="exact")
+            .gte("created_at", window_start)
+            .execute()
+        )
+        slot_log_count = res.count if res.count is not None else len(res.data)
+        is_busy = slot_log_count >= BUSY_LOG_THRESHOLD
+        traffic_state = "busy" if is_busy else "idle"
 
         return {
-            "fastpass_today": fastpass_today,
-            "free_today": free_today,
-            "free_remaining": free_remaining,
-            "is_gate_full": free_remaining <= 0
+            "traffic_state": traffic_state,
+            "is_busy": is_busy,
+            "slot_log_count": slot_log_count,
+            "window_start": window_start,
+            # LP互換用キー
+            "is_open": not is_busy,
+            "remaining": max(0, BUSY_LOG_THRESHOLD - slot_log_count) if not is_busy else 0,
         }
     except Exception as e:
         print(f"Gate status calculation error: {e}")
-        # エラー時は安全のため枠を0（満杯＝留守札）として返す
+        # 判定エラー時は無理に課金させず安全側に倒すか、必要に応じて調整
         return {
-            "fastpass_today": 0,
-            "free_today": 0,
-            "free_remaining": 0,
-            "is_gate_full": True
+            "traffic_state": "idle",
+            "is_busy": False,
+            "slot_log_count": 0,
+            "window_start": window_start,
+            "is_open": True,
+            "remaining": BUSY_LOG_THRESHOLD,
         }
 
-def evaluate_user_access(has_payment_history: bool, has_referrer: bool, is_gate_full: bool) -> str:
+
+def evaluate_user_access(is_busy: bool, remaining_count: int) -> str:
     """
-    ユーザーのアクセス可否および誘導先を自動判定する
-    - 課金履歴あり or 紹介(referrer)持ち → 優先入場（allow_entry）
-    - 課金なし・紹介なし → ゲートの空き状況（is_gate_full）で自動判定
+    閑散期・繁忙期と残りチケット数から動きを決める
+    - 閑散期(idle): チケットを消費せず無料問答（billing_type = 'free'）
+    - 繁忙期(busy) かつ 残数あり: チケットを1消費して問答（billing_type = 'paid'）
+    - 繁忙期(busy) かつ 残数0: 一休さんの気まぐれお断り＆お布施案内
     """
-    # 1. 課金済み、または紹介者（referrer）経由の人は無条件で優先入場
-    if has_payment_history or has_referrer:
-        return "allow_entry"
-        
-    # 2. 一般の通りすがり（ビジター）の場合、ゲートの満杯状況に依存する
-    if is_gate_full:
-        return "blocked_by_gatekeeper"  # 門前払い（留守札表示）
-    else:
-        return "allow_entry_free"       # まだ無料枠が空いているので通す
+    if not is_busy:
+        return "allow_free"
+    if remaining_count > 0:
+        return "allow_paid"
+    return "blocked_busy"
