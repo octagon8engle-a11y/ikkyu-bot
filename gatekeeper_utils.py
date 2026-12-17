@@ -1,8 +1,10 @@
+import calendar
+import os
 from datetime import datetime, timezone, timedelta
 
 JST = timezone(timedelta(hours=9))
 WINDOW_HOURS = 3
-BUSY_LOG_THRESHOLD = 3  # この枠内のログが3個以上で繁忙期（busy）
+MONTHLY_FREE_LIMIT = int(os.getenv("LINE_MONTHLY_FREE_LIMIT", "200"))
 
 
 def get_current_3h_window_start(now: datetime = None) -> str:
@@ -15,29 +17,61 @@ def get_current_3h_window_start(now: datetime = None) -> str:
 
 def calculate_gate_status(supabase_client) -> dict:
     """
-    現在の3時間枠内のログ件数から閑散期(idle) / 繁忙期(busy)を判定する
-    - 枠内ログ3個未満: idle（閑散期・無料問答OK / チケット消費なし）
-    - 枠内ログ3個以上: busy（繁忙期・チケット残数ありなら消費して問答 / 残数0ならお断り）
+    今月の残り通数と残り日数から「本日の無料枠上限（daily_limit）」を自動計算し、
+    本日のログ件数が上限未満なら閑散期(idle)、上限以上なら繁忙期(busy)と判定する。
+    ※エラー応答もLINE通数に含まれる前提で、chat_logs_v2_1 の全件をカウント。
     """
-    window_start = get_current_3h_window_start()
-    today_prefix = datetime.now(JST).strftime("%Y-%m-%d")
+    now = datetime.now(JST)
+    window_start = get_current_3h_window_start(now)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    last_day = calendar.monthrange(now.year, now.month)[1]
+    days_left = last_day - now.day + 1  # 今日を含む今月の残り日数
 
     try:
-        res = (
+        # 1. 今月の累計ログ件数（エラー込み）
+        res_month = (
+            supabase_client.table("chat_logs_v2_1")
+            .select("id", count="exact")
+            .gte("created_at", month_start)
+            .execute()
+        )
+        used_this_month = (
+            res_month.count if res_month.count is not None else len(res_month.data)
+        )
+
+        # 2. 本日の累計ログ件数（エラー込み）
+        res_today = (
+            supabase_client.table("chat_logs_v2_1")
+            .select("id", count="exact")
+            .gte("created_at", today_start)
+            .execute()
+        )
+        used_today = (
+            res_today.count if res_today.count is not None else len(res_today.data)
+        )
+
+        # 3. 3時間枠の件数（参考値・既存互換用）
+        res_slot = (
             supabase_client.table("chat_logs_v2_1")
             .select("id", count="exact")
             .gte("created_at", window_start)
             .execute()
         )
-        slot_log_count = res.count if res.count is not None else len(res.data)
-        is_busy = slot_log_count >= BUSY_LOG_THRESHOLD
-        traffic_state = "busy" if is_busy else "idle"
+        slot_log_count = (
+            res_slot.count if res_slot.count is not None else len(res_slot.data)
+        )
 
-        # LPの繁忙期表示用に「当日の課金問答数（billing_type == 'paid'）」を取得
+        # 4. 本日の課金問答数（LP表示用）
         res_paid_today = (
             supabase_client.table("chat_logs_v2_1")
             .select("id", count="exact")
-            .gte("created_at", f"{today_prefix} 00:00:00")
+            .gte("created_at", today_start)
             .eq("billing_type", "paid")
             .execute()
         )
@@ -47,6 +81,18 @@ def calculate_gate_status(supabase_client) -> dict:
             else len(res_paid_today.data)
         )
 
+        # 5. 月間残り通数と、本日の無料上限（暴走防止キャップ）を自動計算
+        remaining_month = max(0, MONTHLY_FREE_LIMIT - used_this_month)
+        if remaining_month <= 0:
+            daily_limit = 0
+            today_remaining = 0
+        else:
+            daily_limit = max(1, remaining_month // days_left)
+            today_remaining = max(0, daily_limit - used_today)
+
+        is_busy = today_remaining <= 0
+        traffic_state = "busy" if is_busy else "idle"
+
         return {
             "traffic_state": traffic_state,
             "is_busy": is_busy,
@@ -54,6 +100,14 @@ def calculate_gate_status(supabase_client) -> dict:
             "window_start": window_start,
             "today_paid_count": today_paid_count,
             "is_open": not is_busy,
+            # LP表示・自動管理用の追加フィールド
+            "monthly_free_limit": MONTHLY_FREE_LIMIT,
+            "used_this_month": used_this_month,
+            "remaining_month": remaining_month,
+            "days_left": days_left,
+            "used_today": used_today,
+            "daily_limit": daily_limit,
+            "today_remaining": today_remaining,
         }
     except Exception as e:
         print(f"Gate status calculation error: {e}")
@@ -64,6 +118,13 @@ def calculate_gate_status(supabase_client) -> dict:
             "window_start": window_start,
             "today_paid_count": 0,
             "is_open": True,
+            "monthly_free_limit": MONTHLY_FREE_LIMIT,
+            "used_this_month": 0,
+            "remaining_month": MONTHLY_FREE_LIMIT,
+            "days_left": days_left,
+            "used_today": 0,
+            "daily_limit": max(1, MONTHLY_FREE_LIMIT // max(1, days_left)),
+            "today_remaining": max(1, MONTHLY_FREE_LIMIT // max(1, days_left)),
         }
 
 
