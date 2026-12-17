@@ -14,21 +14,50 @@ def render_lp(status: dict = None, ref: str = "", **kwargs) -> str:
         or "https://line.me/R/"
     )
 
-    is_busy = bool(status.get("is_busy", status.get("traffic_state") == "busy" or status.get("is_open") is False))
+    is_busy = bool(
+        status.get(
+            "is_busy",
+            status.get("traffic_state") == "busy" or status.get("is_open") is False,
+        )
+    )
     today_paid_count = int(status.get("today_paid_count", 0) or 0)
+    monthly_free_limit = int(status.get("monthly_free_limit", 200) or 200)
+    remaining_month = status.get("remaining_month")
+    daily_limit = status.get("daily_limit")
+    today_remaining = status.get("today_remaining")
+
+    if remaining_month is not None and daily_limit is not None and today_remaining is not None:
+        quota_box_html = f"""
+        <div class="quota-box">
+            <div class="quota-title">📢 草庵のぶっちゃけ状況（LINE無料枠）</div>
+            <div class="quota-row">
+                <span>今月の無料枠</span>
+                <strong>残り {int(remaining_month)} / {monthly_free_limit} 通</strong>
+            </div>
+            <div class="quota-row">
+                <span>本日の無料枠（暴走防止上限）</span>
+                <strong>あと {int(today_remaining)} / {int(daily_limit)} 通</strong>
+            </div>
+        </div>
+        """
+    else:
+        quota_box_html = ""
 
     if is_busy:
         live_badge_color = "#e11d48"
-        live_status_text = f"現在混み合い中（本日のファストパス問答：{today_paid_count}回）"
-        period_hook = "・いまは混み合う刻限。ファストパス（問答券）で割り込み問答も可能"
+        live_status_text = f"本日の無料枠は終了（ファストパス問答：{today_paid_count}回）"
+        period_hook = "・本日の無料枠は売り切れ。問答券（ファストパス）で割り込み問答も可能"
         cta_label = "LINEで一休さんと問答する"
-        sub_note_text = "空いている刻限は無料で問答可能／混み合う刻限は問答券で優先案内"
+        sub_note_text = "無料枠が復活する明日まで待つか、問答券で今すぐ一発ぶつけられます"
     else:
         live_badge_color = "#10b981"
-        live_status_text = "現在空いてます（閑散期につき無料問答チャンス！）"
-        period_hook = "・いまは閑散期につき無料問答チャンス！まずは気軽に草庵を覗く"
+        if today_remaining is not None:
+            live_status_text = f"現在空いてます（本日の無料枠：あと{int(today_remaining)}通！）"
+        else:
+            live_status_text = "現在空いてます（無料問答チャンス！）"
+        period_hook = "・今はまだ空いてるゆえ無料チャンス！枠があるうちに好き勝手投げ込まれよ"
         cta_label = "LINEで一休さんと無料問答する"
-        sub_note_text = "いま空いている時間帯は無料でお試しいただけます"
+        sub_note_text = "枠が空いているうちは無料でお試しいただけます（早い者勝ち）"
 
     live_status_text = html.escape(live_status_text)
 
@@ -118,7 +147,33 @@ def render_lp(status: dict = None, ref: str = "", **kwargs) -> str:
         .lead {{
             font-size: 0.94rem;
             color: #d1d5db;
-            margin-bottom: 22px;
+            margin-bottom: 18px;
+        }}
+        .quota-box {{
+            background: rgba(16, 185, 129, 0.08);
+            border: 1px solid rgba(16, 185, 129, 0.35);
+            border-radius: 14px;
+            padding: 12px 16px;
+            margin-bottom: 18px;
+            text-align: left;
+            font-size: 0.84rem;
+        }}
+        .quota-title {{
+            font-size: 0.78rem;
+            font-weight: 700;
+            color: #34d399;
+            margin-bottom: 6px;
+        }}
+        .quota-row {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            color: #e5e7eb;
+            padding: 2px 0;
+        }}
+        .quota-row strong {{
+            color: #ffffff;
+            font-variant-numeric: tabular-nums;
         }}
         .hook-list {{
             background: rgba(255, 255, 255, 0.03);
@@ -223,14 +278,16 @@ def render_lp(status: dict = None, ref: str = "", **kwargs) -> str:
             <div class="reel-tag">🍶 破戒僧・一休宗純の草庵</div>
             <h1>煩悩も理屈も、<br>まずは一休にぶつけてみなされ。</h1>
             <p class="lead">
-                説教くさい正解はなし。酒と肉と毒<br>
-                とユーモアで、<br>
-                絡まった頭と心をスッとほぐす問答チャット。
+                ここは毎回リセットされる草庵じゃ。<br>
+                ガチな相談は内緒で、前の恥も覚えとらん。<br>
+                まずは使用例みたいにキャラになりきって遊んでみよ。
             </p>
 
+            {quota_box_html}
+
             <div class="hook-list">
-                <p>・愚痴やモヤモヤをそのまま投げ込む</p>
-                <p>・あえてボケたり、毒を吐かせて遊ぶ</p>
+                <p>・相談や愚痴は内緒でそのまま投げ込む</p>
+                <p>・見栄や言い訳キャラを演じて、SNSに貼って遊ぶ</p>
                 <p>{period_hook}</p>
             </div>
 
@@ -239,7 +296,7 @@ def render_lp(status: dict = None, ref: str = "", **kwargs) -> str:
 
             <div class="referral-hint">
                 🎁 気まぐれな一休さんのご縁で、紹介特典が舞い込むことも
-                <span>※まずは自分の煩悩をぶつけるのが先じゃ</span>
+                <span>※まずは自分の煩悩かキャラをぶつけるのが先じゃ</span>
             </div>
         </section>
 
